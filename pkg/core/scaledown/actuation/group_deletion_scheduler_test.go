@@ -41,11 +41,12 @@ import (
 )
 
 type testIteration struct {
-	toSchedule            []*budgets.NodeGroupView
-	toAbort               []*budgets.NodeGroupView
-	toScheduleAfterAbort  []*budgets.NodeGroupView
-	wantDeleted           int
-	wantNodeDeleteResults map[string]status.NodeDeleteResult
+	toSchedule                      []*budgets.NodeGroupView
+	toAbort                         []*budgets.NodeGroupView
+	toScheduleAfterAbort            []*budgets.NodeGroupView
+	toStartAndScheduleNextIteration []*budgets.NodeGroupView
+	wantDeleted                     int
+	wantNodeDeleteResults           map[string]status.NodeDeleteResult
 }
 
 func TestScheduleDeletion(t *testing.T) {
@@ -130,6 +131,36 @@ func TestScheduleDeletion(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "atomic node group aborted while another node finishes in the next iteration",
+			iterations: []testIteration{
+				{
+					toAbort: mergeLists(
+						generateNodeGroupViewList(atomic2, 0, 1),
+						generateNodeGroupViewList(atomic4, 0, 4),
+					),
+					toStartAndScheduleNextIteration: generateNodeGroupViewList(atomic2, 1, 2),
+					wantNodeDeleteResults: map[string]status.NodeDeleteResult{
+						"atomic-2-node-0": {ResultType: status.NodeDeleteErrorFailedToDelete, Err: cmpopts.AnyError},
+						"atomic-4-node-0": {ResultType: status.NodeDeleteErrorFailedToDelete, Err: cmpopts.AnyError},
+						"atomic-4-node-1": {ResultType: status.NodeDeleteErrorFailedToDelete, Err: cmpopts.AnyError},
+						"atomic-4-node-2": {ResultType: status.NodeDeleteErrorFailedToDelete, Err: cmpopts.AnyError},
+						"atomic-4-node-3": {ResultType: status.NodeDeleteErrorFailedToDelete, Err: cmpopts.AnyError},
+					},
+				},
+				{
+					toSchedule:  generateNodeGroupViewList(atomic4, 0, 4),
+					wantDeleted: 4,
+					wantNodeDeleteResults: map[string]status.NodeDeleteResult{
+						"atomic-2-node-1": {ResultType: status.NodeDeleteErrorFailedToDelete, Err: cmpopts.AnyError},
+					},
+				},
+				{
+					toSchedule:  generateNodeGroupViewList(atomic2, 0, 2),
+					wantDeleted: 6,
+				},
+			},
+		},
 	}
 	for _, tc := range testCases {
 		tc := tc
@@ -155,8 +186,9 @@ func TestScheduleDeletion(t *testing.T) {
 			}
 			scheduler := NewGroupDeletionScheduler(&autoscalingCtx, tracker, batcher, Evictor{EvictionRetryTime: 0, PodEvictionHeadroom: DefaultPodEvictionHeadroom})
 
+			var startedLastIteration []*budgets.NodeGroupView
 			for i, ti := range tc.iterations {
-				allBuckets := append(append(ti.toSchedule, ti.toAbort...), ti.toScheduleAfterAbort...)
+				allBuckets := mergeLists(startedLastIteration, ti.toSchedule, ti.toAbort, ti.toScheduleAfterAbort)
 				for _, bucket := range allBuckets {
 					bucket.Group.(*testprovider.TestNodeGroup).SetCloudProvider(provider)
 					provider.InsertNodeGroup(bucket.Group)
@@ -170,19 +202,24 @@ func TestScheduleDeletion(t *testing.T) {
 				tracker.ClearResultsNotNewerThan(time.Now())
 
 				ctx := test.GetTestContext(t)
-				if err := scheduleAll(ctx, ti.toSchedule, scheduler, tracker); err != nil {
+				if err := scheduleAll(ctx, startedLastIteration, scheduler); err != nil {
+					t.Fatal(err)
+				}
+				// The actuator registers all nodes in the tracker before it prepares any of them for deletion.
+				startDeletions(mergeLists(ti.toSchedule, ti.toAbort, ti.toScheduleAfterAbort, ti.toStartAndScheduleNextIteration), tracker)
+				if err := scheduleAll(ctx, ti.toSchedule, scheduler); err != nil {
 					t.Fatal(err)
 				}
 				for _, bucket := range ti.toAbort {
 					for _, node := range bucket.Nodes {
 						nodeDeleteResult := status.NodeDeleteResult{ResultType: status.NodeDeleteErrorFailedToDelete, Err: cmpopts.AnyError}
-						tracker.StartDeletion(bucket.Group.Id(), node.Name)
 						scheduler.AbortNodeDeletionDueToError(ctx, node, bucket.Group.Id(), false, "simulated abort", nodeDeleteResult)
 					}
 				}
-				if err := scheduleAll(ctx, ti.toScheduleAfterAbort, scheduler, tracker); err != nil {
+				if err := scheduleAll(ctx, ti.toScheduleAfterAbort, scheduler); err != nil {
 					t.Fatal(err)
 				}
+				startedLastIteration = ti.toStartAndScheduleNextIteration
 
 				if batcher.addedNodes != ti.wantDeleted {
 					t.Errorf("Incorrect number of deleted nodes in iteration %v, want %v but got %v", i, ti.wantDeleted, batcher.addedNodes)
@@ -211,14 +248,21 @@ func (b *countingBatcher) AddNodes(ctx context.Context, nodes []*apiv1.Node, nod
 	b.addedNodes += len(nodes)
 }
 
-func scheduleAll(ctx context.Context, toSchedule []*budgets.NodeGroupView, scheduler *GroupDeletionScheduler, tracker *deletiontracker.NodeDeletionTracker) error {
+func startDeletions(buckets []*budgets.NodeGroupView, tracker *deletiontracker.NodeDeletionTracker) {
+	for _, bucket := range buckets {
+		for _, node := range bucket.Nodes {
+			tracker.StartDeletion(bucket.Group.Id(), node.Name)
+		}
+	}
+}
+
+func scheduleAll(ctx context.Context, toSchedule []*budgets.NodeGroupView, scheduler *GroupDeletionScheduler) error {
 	for _, bucket := range toSchedule {
 		bucketSize, err := bucket.Group.TargetSize(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to get target size for node group %q: %s", bucket.Group.Id(), err)
 		}
 		for _, node := range bucket.Nodes {
-			tracker.StartDeletion(bucket.Group.Id(), node.Name)
 			scheduler.ScheduleDeletion(ctx, framework.NewTestNodeInfo(node), bucket.Group, bucketSize, false)
 		}
 	}

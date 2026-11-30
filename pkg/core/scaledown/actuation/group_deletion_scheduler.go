@@ -69,7 +69,12 @@ func (ds *GroupDeletionScheduler) ResetAndReportMetrics() {
 	for _, nodes := range ds.nodeQueue {
 		pendingNodeDeletions += len(nodes)
 	}
-	ds.failuresForGroup = map[string]bool{}
+	for nodeGroupId := range ds.failuresForGroup {
+		// Nodes of a failed atomic node group can finish preparing for deletion in a later scale-down phase, and they must abort then too.
+		if ds.nodeDeletionTracker.DeletionsCount(nodeGroupId) == 0 {
+			delete(ds.failuresForGroup, nodeGroupId)
+		}
+	}
 	// Since the nodes are deleted asynchronously, it's easier to
 	// monitor the pending ones at the beginning of the next scale-down phase.
 	metrics.ObservePendingNodeDeletions(pendingNodeDeletions)
